@@ -332,6 +332,18 @@ func TestTailscaleLogin(t *testing.T) {
 		time.Sleep(10 * time.Minute)
 		stage(t, a, id, "timeout", "")
 	})
+	run("reload drops watcher and result without stopping server", func(t *testing.T, a *Tailscale, f *loginTransport) {
+		f.url = url
+		id := begin(t, a)
+		initial(t, f)
+		stage(t, a, id, "waitingUser", url)
+		a.CancelTailscaleLogin()
+		synctest.Wait()
+		assertReleased(t, f)
+		if _, found := a.TailscaleOperation(id); found || a.closed || a.ctx.Err() != nil {
+			t.Fatal("reload retained old operation or stopped outbound")
+		}
+	})
 	run("close forgets operation", func(t *testing.T, a *Tailscale, f *loginTransport) {
 		f.url = url
 		id := begin(t, a)

@@ -38,6 +38,10 @@ type BrutalOption struct {
 	Down    string `proxy:"down,omitempty"`
 }
 
+func (s *SingMux) TailscaleControl() C.TailscaleController {
+	return C.TailscaleControl(s.ProxyAdapter)
+}
+
 func (s *SingMux) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.Conn, err error) {
 	c, err := s.client.DialContext(ctx, "tcp", M.ParseSocksaddrHostPort(metadata.String(), metadata.DstPort))
 	if err != nil {

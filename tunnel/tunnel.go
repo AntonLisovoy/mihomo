@@ -226,9 +226,26 @@ func RuleProviders() map[string]P.RuleProvider {
 	return ruleProviders
 }
 
+// WithProxyConfig keeps reload from replacing the selected instance while a
+// controller inspects loaded proxies or registers an operation. The callback
+// must treat the maps as read-only.
+func WithProxyConfig(read func(map[string]C.Proxy, map[string]P.ProxyProvider)) {
+	configMux.RLock()
+	defer configMux.RUnlock()
+	read(proxies, providers)
+}
+
 // UpdateProxies handle update proxies
 func UpdateProxies(newProxies map[string]C.Proxy, newProviders map[string]P.ProxyProvider) {
 	configMux.Lock()
+	for name, old := range proxies {
+		if ctl := C.TailscaleControl(old.Adapter()); ctl != nil {
+			next := newProxies[name]
+			if next == nil || C.TailscaleControl(next.Adapter()) != ctl {
+				ctl.CancelTailscaleLogin()
+			}
+		}
+	}
 	proxies = newProxies
 	providers = newProviders
 	configMux.Unlock()

@@ -1,6 +1,9 @@
 package constant
 
-import "time"
+import (
+	"context"
+	"time"
+)
 
 type TailscaleStatus struct {
 	ActiveOperationID *string    `json:"activeOperationId"`
@@ -17,4 +20,25 @@ type TailscaleOperation struct {
 	Phase   string  `json:"phase"`
 	URL     *string `json:"url"`
 	Message string  `json:"message,omitempty"`
+}
+
+const TailscaleDirBusyMessage = "Предыдущее подключение ещё использует этот каталог"
+
+// TailscaleController is implemented only by outbounds with Tailscale support.
+type TailscaleController interface {
+	TailscaleStatus(context.Context) (TailscaleStatus, error)
+	BeginTailscaleLogin() (TailscaleOperation, error)
+	TailscaleOperation(string) (TailscaleOperation, bool)
+	CancelTailscaleLogin()
+	TailscaleStateDir() (path string, busy bool, err error)
+}
+
+// TailscaleControl returns the underlying instance for identity comparisons.
+// Callers retain the owning proxy for as long as they use its controller.
+func TailscaleControl(p ProxyAdapter) TailscaleController {
+	if wrapper, ok := p.(interface{ TailscaleControl() TailscaleController }); ok {
+		return wrapper.TailscaleControl()
+	}
+	controller, _ := p.(TailscaleController)
+	return controller
 }

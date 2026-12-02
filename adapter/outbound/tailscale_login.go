@@ -28,9 +28,14 @@ func (t *Tailscale) BeginTailscaleLogin() (C.TailscaleOperation, error) {
 	if t.activeLogin != nil {
 		return copyTailscaleOperation(t.activeLogin), nil
 	}
+	if _, err := t.beginStartLocked(true); err != nil {
+		return C.TailscaleOperation{}, err
+	}
+	ctx, cancel := context.WithTimeout(t.ctx, tailscaleLoginTimeout)
+	t.loginCancel = cancel
 	op := C.TailscaleOperation{ID: rand.Text(), Phase: "waitingUrl"}
 	t.activeLogin = &op
-	go t.runLogin(op.ID)
+	go t.runLogin(ctx, cancel, op.ID)
 	return op, nil
 }
 
@@ -60,8 +65,25 @@ func (t *Tailscale) activeLoginIDLocked() *string {
 	return new(t.activeLogin.ID)
 }
 
-func (t *Tailscale) runLogin(id string) {
-	ctx, cancel := context.WithTimeout(t.ctx, tailscaleLoginTimeout)
+// CancelTailscaleLogin forgets this generation's observation. Existing
+// connections and the server's own already-initiated login can continue.
+func (t *Tailscale) CancelTailscaleLogin() {
+	t.lifecycleMu.Lock()
+	defer t.lifecycleMu.Unlock()
+	t.cancelLoginLocked()
+}
+
+func (t *Tailscale) cancelLoginLocked() {
+	if t.loginCancel != nil {
+		t.loginCancel()
+		t.releaseLoginClaimLocked()
+		t.loginCancel = nil
+	}
+	t.activeLogin = nil
+	t.lastLogin = nil
+}
+
+func (t *Tailscale) runLogin(ctx context.Context, cancel context.CancelFunc, id string) {
 	defer cancel()
 	message := t.watchLogin(ctx, id)
 	phase := "complete"
@@ -73,6 +95,8 @@ func (t *Tailscale) runLogin(id string) {
 	t.lifecycleMu.Lock()
 	defer t.lifecycleMu.Unlock()
 	if t.activeLogin != nil && t.activeLogin.ID == id {
+		t.loginCancel = nil
+		t.releaseLoginClaimLocked()
 		t.lastLogin = &C.TailscaleOperation{ID: id, Phase: phase, Message: message}
 		t.activeLogin = nil
 	}

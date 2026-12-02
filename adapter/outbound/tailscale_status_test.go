@@ -113,6 +113,7 @@ func TestTailscalePassiveStatus(t *testing.T) {
 		adapter := &Tailscale{
 			ctx: lifetime, cancel: cancel,
 			server:        &tsnet.Server{Dir: stateDir},
+			option:        TailscaleOption{StateDir: stateDir},
 			backendInitCh: make(chan struct{}),
 		}
 		t.Cleanup(func() {

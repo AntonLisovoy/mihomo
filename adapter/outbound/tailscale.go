@@ -43,6 +43,8 @@ type Tailscale struct {
 
 	lifecycleMu   sync.Mutex
 	startDone     chan struct{}
+	dirLease      stateDirLease
+	loginCancel   context.CancelFunc
 	startErr      error
 	serverStarted bool
 	statusClient  tailscaleLocalClient
@@ -204,13 +206,11 @@ func (t *Tailscale) startClient(ctx context.Context) (tailscaleLocalClient, erro
 		t.lifecycleMu.Unlock()
 		return nil, errTailscaleClosed
 	}
-	done := t.startDone
-	if done == nil {
-		done = make(chan struct{})
-		t.startDone = done
-		go t.initializeServer(done)
-	}
+	done, err := t.beginStartLocked(false)
 	t.lifecycleMu.Unlock()
+	if err != nil {
+		return nil, err
+	}
 
 	select {
 	case <-ctx.Done():
@@ -225,6 +225,21 @@ func (t *Tailscale) startClient(ctx context.Context) (tailscaleLocalClient, erro
 	return t.statusClient, t.startErr
 }
 
+// Register each server before scheduling startup. Explicit login upgrades an
+// existing owner's claim atomically. A denied claim is retryable.
+func (t *Tailscale) beginStartLocked(interactive bool) (chan struct{}, error) {
+	if t.startDone == nil || (interactive && t.dirLease.token != nil) {
+		if err := t.claimStateDirLocked(interactive); err != nil {
+			return nil, err
+		}
+	}
+	if t.startDone == nil {
+		t.startDone = make(chan struct{})
+		go t.initializeServer(t.startDone)
+	}
+	return t.startDone, nil
+}
+
 func (t *Tailscale) initializeServer(done chan struct{}) {
 	lc, started, err := t.startServer()
 	if err != nil {
@@ -235,6 +250,9 @@ func (t *Tailscale) initializeServer(done chan struct{}) {
 	defer t.lifecycleMu.Unlock()
 	t.startErr = err
 	t.serverStarted = started
+	if !started {
+		t.releaseStateDirLocked()
+	}
 	if !t.closed && err == nil {
 		t.statusClient = lc
 		go t.watchBackendState(lc)
@@ -507,8 +525,7 @@ func (t *Tailscale) IsL3Protocol(metadata *C.Metadata) bool {
 func (t *Tailscale) Close() error {
 	t.lifecycleMu.Lock()
 	t.closed = true
-	t.activeLogin = nil
-	t.lastLogin = nil
+	t.cancelLoginLocked()
 	t.statusClient = nil
 	done := t.startDone
 	t.lifecycleMu.Unlock()
@@ -521,7 +538,13 @@ func (t *Tailscale) Close() error {
 		// tsnet.Server.Close() must not be called before or concurrently with Start.
 		<-done
 		if t.serverStarted {
-			return t.server.Close()
+			err := t.server.Close()
+			if err == nil {
+				t.lifecycleMu.Lock()
+				t.releaseStateDirLocked()
+				t.lifecycleMu.Unlock()
+			}
+			return err
 		}
 	}
 	return nil
