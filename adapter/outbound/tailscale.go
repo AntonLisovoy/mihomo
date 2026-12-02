@@ -24,6 +24,7 @@ import (
 	D "github.com/miekg/dns"
 	"github.com/samber/lo"
 	ts "tailscale.com"
+	"tailscale.com/client/local"
 	"tailscale.com/envknob"
 	"tailscale.com/hostinfo"
 	"tailscale.com/ipn"
@@ -39,14 +40,17 @@ type Tailscale struct {
 	option      TailscaleOption
 	ctx         context.Context
 	cancel      context.CancelFunc
-	startOnce   sync.Once
-	startErr    error
+
+	lifecycleMu   sync.Mutex
+	startDone     chan struct{}
+	startErr      error
+	serverStarted bool
+	statusClient  tailscaleStatusClient
+	closed        bool
 
 	backendInitOnce sync.Once
 	backendInitCh   chan struct{}
 	backendInitErr  error
-
-	serverStarted bool
 
 	unregisterDNSResolver func()
 }
@@ -183,24 +187,57 @@ func NewTailscale(option TailscaleOption) (*Tailscale, error) {
 	return outbound, nil
 }
 
+var errTailscaleClosed = errors.New("tailscale outbound closed")
+
 func (t *Tailscale) start() error {
-	t.startOnce.Do(func() {
-		if err := t.server.Start(); err != nil {
-			t.startErr = err
+	t.lifecycleMu.Lock()
+	if t.closed {
+		t.lifecycleMu.Unlock()
+		return errTailscaleClosed
+	}
+	done := t.startDone
+	if done == nil {
+		done = make(chan struct{})
+		t.startDone = done
+		t.lifecycleMu.Unlock()
+
+		lc, serverStarted, err := t.startServer()
+		if err != nil {
 			t.setBackendInitialized(err)
-			return
 		}
-		t.serverStarted = true
-		ctx, cancel := context.WithTimeout(t.ctx, 30*time.Second)
-		defer cancel()
-		if err := t.applyPrefs(ctx); err != nil {
-			t.startErr = err
-			t.setBackendInitialized(err)
-			return
+
+		t.lifecycleMu.Lock()
+		t.startErr = err
+		t.serverStarted = serverStarted
+		if !t.closed && err == nil {
+			t.statusClient = lc
+			go t.watchBackendState(lc)
 		}
-		go t.watchBackendState()
-	})
+		close(done)
+	} else {
+		t.lifecycleMu.Unlock()
+		<-done
+		t.lifecycleMu.Lock()
+	}
+	defer t.lifecycleMu.Unlock()
+	if t.closed {
+		return errTailscaleClosed
+	}
 	return t.startErr
+}
+
+func (t *Tailscale) startServer() (*local.Client, bool, error) {
+	// LocalClient starts tsnet and returns the client once the server is ready.
+	lc, err := t.server.LocalClient()
+	if err != nil {
+		return nil, false, err
+	}
+	ctx, cancel := context.WithTimeout(t.ctx, 30*time.Second)
+	defer cancel()
+	if err := t.applyPrefs(ctx, lc); err != nil {
+		return nil, true, err
+	}
+	return lc, true, nil
 }
 
 func (t *Tailscale) ensureStarted(ctx context.Context) error {
@@ -210,12 +247,7 @@ func (t *Tailscale) ensureStarted(ctx context.Context) error {
 	return t.waitBackendInitialized(ctx)
 }
 
-func (t *Tailscale) watchBackendState() {
-	lc, err := t.server.LocalClient()
-	if err != nil {
-		t.setBackendInitialized(err)
-		return
-	}
+func (t *Tailscale) watchBackendState(lc *local.Client) {
 	watcher, err := lc.WatchIPNBus(t.ctx, ipn.NotifyInitialState)
 	if err != nil {
 		t.setBackendInitialized(err)
@@ -243,7 +275,7 @@ func (t *Tailscale) watchBackendState() {
 			}
 		}
 		if exitNodeNeedsStatus && *n.State == ipn.Running {
-			if err := t.applyExitNodePrefs(t.ctx); err != nil {
+			if err := t.applyExitNodePrefs(t.ctx, lc); err != nil {
 				log.Warnln("[Tailscale](%s) set exit node failed: %v", t.Name(), err)
 			}
 			return
@@ -269,7 +301,7 @@ func (t *Tailscale) waitBackendInitialized(ctx context.Context) error {
 	}
 }
 
-func (t *Tailscale) applyPrefs(ctx context.Context) error {
+func (t *Tailscale) applyPrefs(ctx context.Context, lc *local.Client) error {
 	mp, err := buildTailscaleMaskedPrefs(t.option)
 	if err != nil {
 		return err
@@ -277,22 +309,14 @@ func (t *Tailscale) applyPrefs(ctx context.Context) error {
 	if mp == nil {
 		return nil
 	}
-	lc, err := t.server.LocalClient()
-	if err != nil {
-		return err
-	}
 	_, err = lc.EditPrefs(ctx, mp)
 	return err
 }
 
-func (t *Tailscale) applyExitNodePrefs(ctx context.Context) error {
+func (t *Tailscale) applyExitNodePrefs(ctx context.Context, lc *local.Client) error {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 
-	lc, err := t.server.LocalClient()
-	if err != nil {
-		return err
-	}
 	status, err := lc.Status(ctx)
 	if err != nil {
 		return err
@@ -465,15 +489,22 @@ func (t *Tailscale) IsL3Protocol(metadata *C.Metadata) bool {
 }
 
 func (t *Tailscale) Close() error {
+	t.lifecycleMu.Lock()
+	t.closed = true
+	t.statusClient = nil
+	done := t.startDone
+	t.lifecycleMu.Unlock()
+
 	t.cancel()
 	if t.unregisterDNSResolver != nil {
 		t.unregisterDNSResolver()
 	}
-	t.startOnce.Do(func() {
-		t.startErr = errors.New("tailscale outbound closed")
-	})
-	if t.server != nil && t.serverStarted { // tsnet.Server.Close() must not be called before or concurrently with Start.
-		return t.server.Close()
+	if done != nil {
+		// tsnet.Server.Close() must not be called before or concurrently with Start.
+		<-done
+		if t.serverStarted {
+			return t.server.Close()
+		}
 	}
 	return nil
 }
