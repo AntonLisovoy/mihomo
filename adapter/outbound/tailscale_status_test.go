@@ -21,10 +21,19 @@ import (
 	"tailscale.com/types/views"
 )
 
-type tailscaleStatusFunc func(context.Context) (*ipnstate.Status, error)
+// These fixtures only provide passive status. Any attempt to start login or
+// subscribe to the bus through the embedded nil interface fails the test.
+type passiveTailscaleClient struct {
+	tailscaleLocalClient
+	status func(context.Context) (*ipnstate.Status, error)
+}
 
-func (f tailscaleStatusFunc) StatusWithoutPeers(ctx context.Context) (*ipnstate.Status, error) {
-	return f(ctx)
+func tailscaleStatusFunc(f func(context.Context) (*ipnstate.Status, error)) passiveTailscaleClient {
+	return passiveTailscaleClient{status: f}
+}
+
+func (f passiveTailscaleClient) StatusWithoutPeers(ctx context.Context) (*ipnstate.Status, error) {
+	return f.status(ctx)
 }
 
 func TestTailscalePassiveStatus(t *testing.T) {

@@ -45,7 +45,9 @@ type Tailscale struct {
 	startDone     chan struct{}
 	startErr      error
 	serverStarted bool
-	statusClient  tailscaleStatusClient
+	statusClient  tailscaleLocalClient
+	activeLogin   *C.TailscaleOperation
+	lastLogin     *C.TailscaleOperation
 	closed        bool
 
 	backendInitOnce sync.Once
@@ -190,40 +192,54 @@ func NewTailscale(option TailscaleOption) (*Tailscale, error) {
 var errTailscaleClosed = errors.New("tailscale outbound closed")
 
 func (t *Tailscale) start() error {
+	_, err := t.startClient(t.ctx)
+	return err
+}
+
+// startClient shares server startup across traffic and explicit logins. A login
+// deadline can expire while another caller is still waiting for tsnet to start.
+func (t *Tailscale) startClient(ctx context.Context) (tailscaleLocalClient, error) {
 	t.lifecycleMu.Lock()
 	if t.closed {
 		t.lifecycleMu.Unlock()
-		return errTailscaleClosed
+		return nil, errTailscaleClosed
 	}
 	done := t.startDone
 	if done == nil {
 		done = make(chan struct{})
 		t.startDone = done
-		t.lifecycleMu.Unlock()
-
-		lc, serverStarted, err := t.startServer()
-		if err != nil {
-			t.setBackendInitialized(err)
-		}
-
-		t.lifecycleMu.Lock()
-		t.startErr = err
-		t.serverStarted = serverStarted
-		if !t.closed && err == nil {
-			t.statusClient = lc
-			go t.watchBackendState(lc)
-		}
-		close(done)
-	} else {
-		t.lifecycleMu.Unlock()
-		<-done
-		t.lifecycleMu.Lock()
+		go t.initializeServer(done)
 	}
+	t.lifecycleMu.Unlock()
+
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-done:
+	}
+	t.lifecycleMu.Lock()
 	defer t.lifecycleMu.Unlock()
 	if t.closed {
-		return errTailscaleClosed
+		return nil, errTailscaleClosed
 	}
-	return t.startErr
+	return t.statusClient, t.startErr
+}
+
+func (t *Tailscale) initializeServer(done chan struct{}) {
+	lc, started, err := t.startServer()
+	if err != nil {
+		t.setBackendInitialized(err)
+	}
+
+	t.lifecycleMu.Lock()
+	defer t.lifecycleMu.Unlock()
+	t.startErr = err
+	t.serverStarted = started
+	if !t.closed && err == nil {
+		t.statusClient = lc
+		go t.watchBackendState(lc)
+	}
+	close(done)
 }
 
 func (t *Tailscale) startServer() (*local.Client, bool, error) {
@@ -491,6 +507,8 @@ func (t *Tailscale) IsL3Protocol(metadata *C.Metadata) bool {
 func (t *Tailscale) Close() error {
 	t.lifecycleMu.Lock()
 	t.closed = true
+	t.activeLogin = nil
+	t.lastLogin = nil
 	t.statusClient = nil
 	done := t.startDone
 	t.lifecycleMu.Unlock()

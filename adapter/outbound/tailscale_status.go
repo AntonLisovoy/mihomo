@@ -9,18 +9,23 @@ import (
 
 	C "github.com/metacubex/mihomo/constant"
 
+	"tailscale.com/client/local"
+	"tailscale.com/ipn"
 	"tailscale.com/ipn/ipnstate"
 )
 
 const tailscaleStatusTimeout = 3 * time.Second
 
-type tailscaleStatusClient interface {
+type tailscaleLocalClient interface {
+	WatchIPNBus(context.Context, ipn.NotifyWatchOpt) (*local.IPNBusWatcher, error)
+	StartLoginInteractive(context.Context) error
 	StatusWithoutPeers(context.Context) (*ipnstate.Status, error)
 }
 
 // TailscaleStatus reads the current state without starting the outbound.
 func (t *Tailscale) TailscaleStatus(ctx context.Context) (C.TailscaleStatus, error) {
 	t.lifecycleMu.Lock()
+	status := C.TailscaleStatus{State: "idle", Tags: []string{}, ActiveOperationID: t.activeLoginIDLocked()}
 	client, closed, startDone, startupErr := t.statusClient, t.closed, t.startDone, t.startErr
 	if startupErr == nil {
 		select {
@@ -31,7 +36,6 @@ func (t *Tailscale) TailscaleStatus(ctx context.Context) (C.TailscaleStatus, err
 	}
 	t.lifecycleMu.Unlock()
 
-	status := C.TailscaleStatus{State: "idle", Tags: []string{}}
 	if closed {
 		status.State = "stopped"
 		return status, nil
@@ -55,6 +59,7 @@ func (t *Tailscale) TailscaleStatus(ctx context.Context) (C.TailscaleStatus, err
 
 	t.lifecycleMu.Lock()
 	closed = t.closed
+	status.ActiveOperationID = t.activeLoginIDLocked()
 	t.lifecycleMu.Unlock()
 	if closed {
 		status.State = "stopped"
