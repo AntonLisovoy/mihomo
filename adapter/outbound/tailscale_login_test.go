@@ -17,6 +17,7 @@ import (
 	C "github.com/metacubex/mihomo/constant"
 
 	"tailscale.com/client/local"
+	"tailscale.com/feature/buildfeatures"
 	"tailscale.com/ipn"
 	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/tailcfg"
@@ -27,13 +28,14 @@ import (
 // same streaming watcher used in production. Wait drains its work before the
 // fixture changes the status returned by the next request.
 type loginTransport struct {
-	t           *testing.T
-	status      ipnstate.Status
-	url         string
-	watchErr    error
-	events      chan ipn.Notify
-	reader      *io.PipeReader
-	panelStarts int
+	persistedKey *key.NodePublic
+	t            *testing.T
+	status       ipnstate.Status
+	url          string
+	watchErr     error
+	events       chan ipn.Notify
+	reader       *io.PipeReader
+	panelStarts  int
 }
 
 func (f *loginTransport) RoundTrip(r *http.Request) (*http.Response, error) {
@@ -72,6 +74,15 @@ func (f *loginTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 			f.events <- ipn.Notify{BrowseToURL: new(f.url)}
 		}
 		response.StatusCode = 204
+	case "/localapi/v0/tka/status":
+		if f.panelStarts != 0 {
+			f.t.Error("read persisted key after starting interactive login")
+		}
+		b, err := json.Marshal(ipnstate.TailnetLockStatus{NodeKey: f.persistedKey})
+		if err != nil {
+			return nil, err
+		}
+		response.Body = io.NopCloser(strings.NewReader(string(b)))
 	case "/localapi/v0/status":
 		if r.URL.Query().Get("peers") != "false" {
 			f.t.Error("requested peer data")
@@ -90,7 +101,7 @@ func (f *loginTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 func TestTailscaleLogin(t *testing.T) {
 	oldKey, nextKey := key.NewNode().Public(), key.NewNode().Public()
 	status := func(state ipn.State, k key.NodePublic) ipnstate.Status {
-		s := ipnstate.Status{BackendState: state.String()}
+		s := ipnstate.Status{BackendState: state.String(), HaveNodeKey: !k.IsZero()}
 		if !k.IsZero() {
 			s.Self = &ipnstate.PeerStatus{PublicKey: k}
 		}
@@ -182,6 +193,43 @@ func TestTailscaleLogin(t *testing.T) {
 		if err != nil || st.ActiveOperationID != nil {
 			t.Fatalf("completed operation still active: %+v %v", st, err)
 		}
+	})
+
+	// A profile may have a persisted key before the first netmap supplies
+	// Self.PublicKey, including when the persisted session has expired.
+	for _, initialState := range []ipn.State{ipn.Starting, ipn.NeedsLogin} {
+		run("persisted identity without netmap "+initialState.String(), func(t *testing.T, a *Tailscale, f *loginTransport) {
+			if !buildfeatures.HasTailnetLock {
+				t.Skip("LocalAPI persisted public key reader is compiled out")
+			}
+			f.status = ipnstate.Status{HaveNodeKey: true, BackendState: initialState.String()}
+			f.persistedKey = &oldKey
+			f.url = url
+			id := begin(t, a)
+			initial(t, f)
+			stage(t, a, id, "waitingUser", url)
+			if initialState == ipn.Starting {
+				f.status = status(ipn.Running, oldKey)
+				f.events <- ipn.Notify{State: new(ipn.Running)}
+				stage(t, a, id, "waitingUser", url)
+			}
+			// An expired profile can receive its first netmap only after
+			// renewal. Its persisted public key still proves rotation.
+			f.status = status(ipn.Running, nextKey)
+			f.events <- ipn.Notify{SelfChange: &tailcfg.Node{Key: nextKey}}
+			stage(t, a, id, "complete", "")
+		})
+	}
+
+	run("persisted key missing from LocalAPI", func(t *testing.T, a *Tailscale, f *loginTransport) {
+		id := begin(t, a)
+		synctest.Wait()
+		f.events <- ipn.Notify{InitialStatus: &ipnstate.Status{BackendState: "Starting", HaveNodeKey: true}}
+		op := stage(t, a, id, "failed", "")
+		if op.Message == "" || f.panelStarts != 0 {
+			t.Fatalf("started login without a reliable baseline: %+v calls=%d", op, f.panelStarts)
+		}
+		assertReleased(t, f)
 	})
 
 	run("changed key before running", func(t *testing.T, a *Tailscale, f *loginTransport) {

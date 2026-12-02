@@ -95,7 +95,10 @@ func (t *Tailscale) watchLogin(ctx context.Context, id string) string {
 	if err != nil || initial.ErrMessage != nil || initial.InitialStatus == nil {
 		return "Could not read the initial Tailscale status"
 	}
-	original := tailscaleSelfKey(initial.InitialStatus)
+	original, ok := tailscaleLoginBaseline(ctx, lc, initial.InitialStatus)
+	if !ok {
+		return "Could not confirm the existing Tailscale node key"
+	}
 	if err := lc.StartLoginInteractive(ctx); err != nil {
 		return "Could not request Tailscale login"
 	}
@@ -135,6 +138,28 @@ func (t *Tailscale) watchLogin(ctx context.Context, id string) string {
 			}
 		}
 	}
+}
+
+// Self comes from the netmap, which may not have arrived on a cold or expired
+// node. HaveNodeKey comes from persisted prefs. In that case TailnetLockStatus
+// exposes the persisted public key even when tailnet lock is not enabled.
+func tailscaleLoginBaseline(ctx context.Context, lc tailscaleLocalClient, st *ipnstate.Status) (key.NodePublic, bool) {
+	k := tailscaleSelfKey(st)
+	if !k.IsZero() || !st.HaveNodeKey {
+		return k, true
+	}
+	// This method is absent in builds using ts_omit_tailnetlock.
+	reader, ok := lc.(interface {
+		TailnetLockStatus(context.Context) (*ipnstate.TailnetLockStatus, error)
+	})
+	if !ok {
+		return k, false
+	}
+	status, err := reader.TailnetLockStatus(ctx)
+	if err != nil || status == nil || status.NodeKey == nil || status.NodeKey.IsZero() {
+		return k, false
+	}
+	return *status.NodeKey, true
 }
 
 func tailscaleSelfKey(st *ipnstate.Status) key.NodePublic {
