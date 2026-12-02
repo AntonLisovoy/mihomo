@@ -140,7 +140,11 @@ func TestTailscalePassiveStatus(t *testing.T) {
 			statusClient: tailscaleStatusFunc(func(ctx context.Context) (*ipnstate.Status, error) {
 				entered <- struct{}{}
 				<-ctx.Done()
-				return nil, ctx.Err()
+				err := ctx.Err()
+				if !errors.Is(err, context.Canceled) {
+					t.Errorf("status request ended with %v; want cancellation by Close", err)
+				}
+				return nil, err
 			}),
 		}
 		readCtx, cancelReads := context.WithTimeout(ctx, 5*time.Second)
