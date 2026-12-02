@@ -4,6 +4,7 @@ package outbound
 
 import (
 	"errors"
+	"os"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -46,5 +47,26 @@ func TestTailscaleConcurrentDirectoryClaims(t *testing.T) {
 	winner.releaseStateDirLocked()
 	if err := other.claimStateDirLocked(true); err != nil {
 		t.Fatalf("login denied after old server exited: %v", err)
+	}
+}
+
+func TestTailscaleUnresolvedParentDirectory(t *testing.T) {
+	root := t.TempDir()
+	if err := os.Mkdir(filepath.Join(root, "real"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("real", filepath.Join(root, "alias")); err != nil {
+		t.Fatal(err)
+	}
+	// Do not use filepath.Join here: cleaning the input would erase exactly
+	// the unresolved parent traversal we need to exercise.
+	path := root + filepath.FromSlash("/missing/../alias/state")
+	node := &Tailscale{option: TailscaleOption{StateDir: path}, server: &tsnet.Server{}}
+	defer node.releaseStateDirLocked()
+	if err := node.claimStateDirLocked(true); !errors.Is(err, errTailscaleDirResolution) {
+		t.Fatalf("ambiguous path acquired claim %q, error %v", node.dirLease.path, err)
+	}
+	if node.dirLease.token != nil || node.server.Dir != "" {
+		t.Fatal("ambiguous path reserved or configured the server")
 	}
 }

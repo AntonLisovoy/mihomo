@@ -128,6 +128,14 @@ func TestTailscaleRoutes(t *testing.T) {
 		}
 		call("POST", post, begin, 409)
 	}
+	ambiguous := parse("corp", root+filepath.FromSlash("/missing/../alias/state"))
+	set([]C.Proxy{ambiguous})
+	if got := call("POST", post, begin, 409); got["message"] != "Не удалось определить каталог состояния Tailscale" {
+		t.Fatal(got)
+	}
+	if got := call("GET", get, "", 200)["node"].(map[string]any); got["state"] != "idle" || got["stateDirConflict"] != true {
+		t.Fatal(got)
+	}
 	if err := os.Symlink("cycle", filepath.Join(root, "cycle")); err != nil {
 		t.Fatal(err)
 	}

@@ -47,6 +47,11 @@ func physicalTailscaleDir(path string) (string, error) {
 			break
 		}
 		parent, leaf := filepath.Split(path)
+		// A missing component followed by ".." can lead back through a
+		// different symlink. Joining that suffix would only clean it lexically.
+		if leaf == ".." {
+			break
+		}
 		if leaf == "" {
 			// Strip a trailing separator without cleaning symlink/.. pairs.
 			// An unresolved volume root cannot have a usable existing ancestor.
